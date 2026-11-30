@@ -10,6 +10,8 @@
     "preferTs": true
   },
   "scripts": {
+    "test": "bun test",
+    "test:unit": "bun test test/unit",
     "dev": "bun --watch src/main.ts",
     "start": "bun src/main.ts",
     "migration:create": "bun --bun --env-file=.env mikro-orm migration:create",
