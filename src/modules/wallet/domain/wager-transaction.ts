@@ -1,5 +1,9 @@
 import type { Money } from "../../../shared/domain/money";
-import { InvalidTransactionError } from "./errors/wager-transaction-error";
+import {
+  InvalidTransactionError,
+  InvalidTransactionStateError,
+} from "./errors/wager-transaction-error";
+import { LedgerDirection } from "./wallet-ledger-entry";
 
 export enum WagerTransactionKind {
   Opening = "OPENING",
@@ -173,11 +177,47 @@ export class WagerTransaction {
     return this._processedAt;
   }
 
-  // ---- transições (lançam InvalidTransactionStateError se o estado atual for terminal)
-  //   markProcessed(referenceTransactionId: string | undefined, at: Date): void;
-  //   markPendingReference(): void;
-  //   reject(code: FailureCode): void;
-  //   fail(code: FailureCode): void;
+  markProcessed(referenceTransactionId: string | undefined, at: Date): void {
+    if (this.isTerminal()) {
+      throw new InvalidTransactionStateError(
+        `A transaction já está em estado terminal: ${this._status}`,
+      );
+    }
+    this._status = WagerTransactionStatus.Processed;
+    this._referenceTransactionId = referenceTransactionId;
+    this._processedAt = at;
+  }
+  markPendingReference(): void {
+    if (this.isTerminal()) {
+      throw new InvalidTransactionStateError(
+        `A transaction já está em estado terminal: ${this._status}`,
+      );
+    }
+    if (!this.referenceExternalTransactionId) {
+      throw new InvalidTransactionStateError(
+        `A transaction do tipo ${this.kind} não requer referência.`,
+      );
+    }
+    this._status = WagerTransactionStatus.PendingReference;
+  }
+  reject(code: FailureCode): void {
+    if (this.isTerminal()) {
+      throw new InvalidTransactionStateError(
+        `A transaction já está em estado terminal: ${this._status}`,
+      );
+    }
+    this._status = WagerTransactionStatus.Rejected;
+    this._failureCode = code;
+  }
+  fail(code: FailureCode): void {
+    if (this.isTerminal()) {
+      throw new InvalidTransactionStateError(
+        `A transaction já está em estado terminal: ${this._status}`,
+      );
+    }
+    this._status = WagerTransactionStatus.Failed;
+    this._failureCode = code;
+  }
 
   isTerminal(): boolean {
     return (
@@ -198,5 +238,51 @@ export class WagerTransaction {
   matchesPayload(payloadHash: string): boolean {
     return this.payloadHash === payloadHash;
   }
-  // ledgerDirectionFor(reference?: WagerTransaction): LedgerDirection;
+  ledgerDirectionFor(reference?: WagerTransaction): LedgerDirection {
+    switch (this.kind) {
+      case WagerTransactionKind.Bet:
+        return LedgerDirection.Debit;
+
+      case WagerTransactionKind.Opening:
+      case WagerTransactionKind.Win:
+      case WagerTransactionKind.Refund:
+        return LedgerDirection.Credit;
+
+      case WagerTransactionKind.Loss:
+        throw new InvalidTransactionError("LOSS não movimenta o saldo.");
+
+      case WagerTransactionKind.Rollback:
+        return this.rollbackDirection(reference);
+
+      default: {
+        const _exhaustiveCheck: never = this.kind;
+        throw new InvalidTransactionError(`Tipo inválido: ${this.kind}`);
+      }
+    }
+  }
+
+  private rollbackDirection(reference?: WagerTransaction): LedgerDirection {
+    if (!reference) {
+      throw new InvalidTransactionError(
+        "ROLLBACK precisa da transação original.",
+      );
+    }
+
+    const canBeRolledBack =
+      reference.kind === WagerTransactionKind.Bet ||
+      reference.kind === WagerTransactionKind.Win ||
+      reference.kind === WagerTransactionKind.Refund;
+
+    if (!canBeRolledBack) {
+      throw new InvalidTransactionError(
+        `ROLLBACK não pode reverter ${reference.kind}.`,
+      );
+    }
+
+    const original = reference.ledgerDirectionFor();
+
+    return original === LedgerDirection.Debit
+      ? LedgerDirection.Credit
+      : LedgerDirection.Debit;
+  }
 }
