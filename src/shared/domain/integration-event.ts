@@ -7,6 +7,13 @@ export interface IntegrationEventProps<T> {
   data: T;
 }
 
+export interface EventContext {
+  eventId: string;
+  correlationId: string;
+  causationId?: string;
+  occurredAt: Date;
+}
+
 export abstract class IntegrationEvent<T> {
   abstract readonly eventType: string;
   abstract readonly version: number;
