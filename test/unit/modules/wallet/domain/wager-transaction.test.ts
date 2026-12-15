@@ -8,7 +8,11 @@ import {
   type WagerTransactionState,
   WagerTransactionStatus,
 } from "../../../../../src/modules/wallet/domain/wager-transaction";
-import { InvalidTransactionError } from "../../../../../src/modules/wallet/domain/errors/wager-transaction-error";
+import {
+  InvalidTransactionError,
+  InvalidTransactionStateError,
+} from "../../../../../src/modules/wallet/domain/errors/wager-transaction-error";
+import { LedgerDirection } from "../../../../../src/modules/wallet/domain/wallet-ledger-entry";
 
 // Helpers
 
@@ -51,9 +55,10 @@ function propsForKind(kind: WagerTransactionKind): CreateWagerTransactionProps {
 
 function transactionWithStatus(
   status: WagerTransactionStatus,
+  overrides: Partial<CreateWagerTransactionProps> = {},
 ): WagerTransaction {
   const state: WagerTransactionState = {
-    ...validProps(),
+    ...validProps(overrides),
     status,
   };
 
@@ -233,7 +238,7 @@ describe("WagerTransaction.create - valores", () => {
     expect(() =>
       WagerTransaction.create({
         ...propsForKind(kind),
-        money: money("-25.00"),
+        money: money("25.00").negate(),
       }),
     ).toThrow(InvalidTransactionError);
   });
@@ -254,7 +259,7 @@ describe("WagerTransaction.create - valores", () => {
       WagerTransaction.create(
         validProps({
           kind: WagerTransactionKind.Loss,
-          money: money("-25.00"),
+          money: money("25.00").negate(),
         }),
       ),
     ).toThrow(InvalidTransactionError);
@@ -364,5 +369,172 @@ describe("WagerTransaction.rehydrate", () => {
 
     expect(transaction.kind).toBe(WagerTransactionKind.Refund);
     expect(transaction.referenceExternalTransactionId).toBeUndefined();
+  });
+});
+
+// Transições de estado
+
+describe("WagerTransaction - transições", () => {
+  const processedAt = new Date("2026-01-15T12:00:00.000Z");
+
+  // REFUND tem referência, então pode passar por todos os estados
+  const refundProps = propsForKind(WagerTransactionKind.Refund);
+
+  const openStatuses = [
+    WagerTransactionStatus.Pending,
+    WagerTransactionStatus.PendingReference,
+  ];
+
+  const terminalStatuses = [
+    WagerTransactionStatus.Processed,
+    WagerTransactionStatus.Rejected,
+    WagerTransactionStatus.Failed,
+  ];
+
+  describe.each(openStatuses)("a partir de %s", (status) => {
+    it("markProcessed muda para PROCESSED e guarda referência e data", () => {
+      const transaction = transactionWithStatus(status, refundProps);
+
+      transaction.markProcessed("transaction-original", processedAt);
+
+      expect(transaction.status).toBe(WagerTransactionStatus.Processed);
+      expect(transaction.referenceTransactionId).toBe("transaction-original");
+      expect(transaction.processedAt).toBe(processedAt);
+      expect(transaction.failureCode).toBeUndefined();
+    });
+
+    it("markPendingReference deixa em PENDING_REFERENCE", () => {
+      const transaction = transactionWithStatus(status, refundProps);
+
+      transaction.markPendingReference();
+
+      expect(transaction.status).toBe(WagerTransactionStatus.PendingReference);
+    });
+
+    it("reject muda para REJECTED e guarda o failureCode", () => {
+      const transaction = transactionWithStatus(status, refundProps);
+
+      transaction.reject(FailureCode.ReferenceNotFound);
+
+      expect(transaction.status).toBe(WagerTransactionStatus.Rejected);
+      expect(transaction.failureCode).toBe(FailureCode.ReferenceNotFound);
+      expect(transaction.processedAt).toBeUndefined();
+    });
+
+    it("fail muda para FAILED e guarda o failureCode", () => {
+      const transaction = transactionWithStatus(status, refundProps);
+
+      transaction.fail(FailureCode.ReferenceNotFound);
+
+      expect(transaction.status).toBe(WagerTransactionStatus.Failed);
+      expect(transaction.failureCode).toBe(FailureCode.ReferenceNotFound);
+      expect(transaction.processedAt).toBeUndefined();
+    });
+  });
+
+  describe.each(terminalStatuses)("a partir de %s (terminal)", (status) => {
+    it.each([
+      [
+        "markProcessed",
+        (t: WagerTransaction) =>
+          t.markProcessed("transaction-original", processedAt),
+      ],
+      ["markPendingReference", (t: WagerTransaction) => t.markPendingReference()],
+      [
+        "reject",
+        (t: WagerTransaction) => t.reject(FailureCode.ReferenceNotFound),
+      ],
+      ["fail", (t: WagerTransaction) => t.fail(FailureCode.ReferenceNotFound)],
+    ] as const)("%s lança erro e não altera a transação", (_name, transition) => {
+      const transaction = transactionWithStatus(status, refundProps);
+
+      expect(() => transition(transaction)).toThrow(
+        InvalidTransactionStateError,
+      );
+
+      expect(transaction.status).toBe(status);
+      expect(transaction.referenceTransactionId).toBeUndefined();
+      expect(transaction.failureCode).toBeUndefined();
+      expect(transaction.processedAt).toBeUndefined();
+    });
+  });
+
+  it("markProcessed aceita BET sem referência", () => {
+    const transaction = WagerTransaction.create(validProps());
+
+    transaction.markProcessed(undefined, processedAt);
+
+    expect(transaction.status).toBe(WagerTransactionStatus.Processed);
+    expect(transaction.referenceTransactionId).toBeUndefined();
+  });
+
+  it("markPendingReference rejeita transação sem referência para esperar", () => {
+    const transaction = WagerTransaction.create(validProps());
+
+    expect(() => transaction.markPendingReference()).toThrow(
+      InvalidTransactionStateError,
+    );
+    expect(transaction.status).toBe(WagerTransactionStatus.Pending);
+  });
+});
+
+// ledgerDirectionFor()
+
+describe("WagerTransaction.ledgerDirectionFor", () => {
+  it.each([
+    [WagerTransactionKind.Opening, LedgerDirection.Credit],
+    [WagerTransactionKind.Bet, LedgerDirection.Debit],
+    [WagerTransactionKind.Win, LedgerDirection.Credit],
+    [WagerTransactionKind.Refund, LedgerDirection.Credit],
+  ] as const)("%s retorna %s", (kind, expected) => {
+    const transaction = WagerTransaction.create(propsForKind(kind));
+
+    expect(transaction.ledgerDirectionFor()).toBe(expected);
+  });
+
+  it("LOSS lança erro porque não movimenta saldo", () => {
+    const loss = WagerTransaction.create(
+      propsForKind(WagerTransactionKind.Loss),
+    );
+
+    expect(() => loss.ledgerDirectionFor()).toThrow(InvalidTransactionError);
+  });
+
+  it.each([
+    [WagerTransactionKind.Bet, LedgerDirection.Credit],
+    [WagerTransactionKind.Win, LedgerDirection.Debit],
+    [WagerTransactionKind.Refund, LedgerDirection.Debit],
+  ] as const)("ROLLBACK de %s retorna %s", (referenceKind, expected) => {
+    const reference = WagerTransaction.create(propsForKind(referenceKind));
+    const rollback = WagerTransaction.create(
+      propsForKind(WagerTransactionKind.Rollback),
+    );
+
+    expect(rollback.ledgerDirectionFor(reference)).toBe(expected);
+  });
+
+  it("ROLLBACK sem a transação original lança erro", () => {
+    const rollback = WagerTransaction.create(
+      propsForKind(WagerTransactionKind.Rollback),
+    );
+
+    expect(() => rollback.ledgerDirectionFor()).toThrow(
+      InvalidTransactionError,
+    );
+  });
+
+  it.each([
+    WagerTransactionKind.Opening,
+    WagerTransactionKind.Loss,
+    WagerTransactionKind.Rollback,
+  ])("ROLLBACK de %s lança erro", (referenceKind) => {
+    const reference = WagerTransaction.create(propsForKind(referenceKind));
+    const rollback = WagerTransaction.create(
+      propsForKind(WagerTransactionKind.Rollback),
+    );
+
+    expect(() => rollback.ledgerDirectionFor(reference)).toThrow(
+      `ROLLBACK não pode reverter ${referenceKind}`,
+    );
   });
 });
